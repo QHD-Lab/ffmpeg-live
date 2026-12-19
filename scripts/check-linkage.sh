@@ -67,9 +67,16 @@ check_macho_deps() {
   done <<< "$deps"
 
   # Ensure no Homebrew, /usr/local, or host-specific LC_RPATH entries leaked in.
+  # Dylibs carry @loader_path first so dlopen from any bundle or external user directory resolves
+  # sibling libav* libraries from the same directory even when Hardened Runtime strips DYLD_LIBRARY_PATH.
   local rpaths
   rpaths=$(otool -l "$target" | awk '/cmd LC_RPATH/{f=1;next} f&&/path /{print $2; f=0}')
-  if [ "$is_dylib" -eq 0 ]; then
+  if [ "$is_dylib" -eq 1 ]; then
+    local first_rpath
+    first_rpath=$(echo "$rpaths" | head -n 1)
+    [ "$first_rpath" = '@loader_path' ] \
+      || fail "$target first LC_RPATH must be @loader_path (got: $rpaths)"
+  else
     echo "$rpaths" | grep -Fxq '@executable_path/../lib' \
       || fail "$target missing LC_RPATH @executable_path/../lib (got: $rpaths)"
   fi

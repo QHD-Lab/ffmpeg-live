@@ -332,7 +332,7 @@ build_darwin_arm64() {
         --pkg-config=pkg-config \
         --pkg-config-flags=--static \
         --extra-cflags="-arch arm64 -mmacosx-version-min=$MACOSX_DEPLOYMENT_TARGET" \
-        --extra-ldflags="-arch arm64 -mmacosx-version-min=$MACOSX_DEPLOYMENT_TARGET -Wl,-rpath,@executable_path/../lib" \
+        --extra-ldflags="-arch arm64 -mmacosx-version-min=$MACOSX_DEPLOYMENT_TARGET -Wl,-rpath,@loader_path -Wl,-rpath,@executable_path/../lib" \
         "${FFMPEG_FLAGS[@]}"
     make -j"$JOBS"
     make DESTDIR="$destdir" install
