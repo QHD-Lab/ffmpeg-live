@@ -118,7 +118,7 @@ collect_ffmpeg_flags() {
       --enable-decoder=h264,hevc,aac
       --enable-hwaccel=h264_videotoolbox,hevc_videotoolbox
       --enable-parser=h264,hevc,aac
-      --enable-bsf=h264_mp4toannexb,hevc_mp4toannexb,extract_extradata,aac_adtstoasc
+      --enable-bsf=h264_mp4toannexb,hevc_mp4toannexb,extract_extradata
       --enable-filter=abuffer,abuffersink,aresample,aformat,anull,atrim,buffer,buffersink,null,format,trim
     )
   fi
@@ -138,15 +138,27 @@ collect_ffmpeg_flags() {
   fi
 
   # ---------------------------------------------------------------------------
-  # Reserved Group: rtmp (V1 RTMP/RTMPS + Enhanced RTMP; disabled in SRT minimal probe)
+  # Group: rtmp (V1 RTMP/RTMPS + V2 Enhanced RTMP via FLV; shares static OpenSSL 3)
+  # Relies on core group's h264/hevc/aac parsers (used by flv demuxer AVSTREAM_PARSE_HEADERS)
+  # and extract_extradata bsf (used by flv muxer for Annex-B -> AVCC/HVCC sequence header).
+  # aac_adtstoasc is explicitly enabled for ADTS AAC (e.g. MPEG-TS -c copy) -> FLV muxing.
+  # Legacy rtmpt/rtmpts/rtmpe/rtmpte and SWF zlib decompression stay disabled.
   # ---------------------------------------------------------------------------
   if has_group rtmp; then
+    case "$CRYPTO_BACKEND" in
+      openssl)
+        FFMPEG_FLAGS+=(--enable-openssl)
+        ;;
+      *)
+        echo "ERROR: rtmp group currently requires CRYPTO_BACKEND=openssl (got '$CRYPTO_BACKEND')" >&2
+        exit 1
+        ;;
+    esac
     FFMPEG_FLAGS+=(
-      --enable-openssl
       --enable-protocol=tcp,tls,rtmp,rtmps
       --enable-demuxer=flv
       --enable-muxer=flv
-      --enable-bsf=h264_metadata,hevc_metadata,extract_extradata
+      --enable-bsf=aac_adtstoasc
     )
   fi
 
@@ -205,20 +217,35 @@ collect_ffmpeg_flags() {
 
 build_openssl_darwin_arm64() {
   local work=$1 prefix=$2
+  local ossl_dest="$work/openssl-dest"
   echo "== OpenSSL $OPENSSL_VERSION (static, darwin-arm64)"
   tar -xzf "$DL/${OPENSSL_URL##*/}" -C "$work/src"
+  rm -rf "$ossl_dest"
   (
     cd "$work/src/openssl-$OPENSSL_VERSION"
+    # Use neutral fixed prefix and openssldir matching FFmpeg's --prefix=/opt/ffmpeg-live so:
+    #   1. No build-host workspace path leaks into libcrypto/libavformat (OPENSSLDIR/ENGINESDIR/MODULESDIR/compiler_flags).
+    #   2. At runtime on user Macs, OpenSSL fails closed when ca_file is omitted instead of reading
+    #      a non-existent build-host path or an incompatible LibreSSL /etc/ssl/openssl.cnf.
     ./Configure darwin64-arm64-cc \
       no-shared no-tests no-apps no-docs no-module no-dso \
-      --prefix="$prefix" \
+      --prefix=/opt/ffmpeg-live \
       --libdir=lib \
-      --openssldir="$prefix/ssl" \
+      --openssldir=/opt/ffmpeg-live/ssl \
       "-mmacosx-version-min=$MACOSX_DEPLOYMENT_TARGET" \
       -fPIC
     make -j"$JOBS" build_sw
-    make install_sw
+    make DESTDIR="$ossl_dest" install_sw
   )
+  cp -R "$ossl_dest/opt/ffmpeg-live/." "$prefix/"
+
+  # Make staged internal OpenSSL pkg-config files relocatable for libsrt and FFmpeg configure.
+  local pc
+  shopt -s nullglob
+  for pc in "$prefix"/lib/pkgconfig/*.pc; do
+    sed -i '' 's|^prefix=/opt/ffmpeg-live$|prefix=${pcfiledir}/../..|' "$pc"
+  done
+  shopt -u nullglob
 }
 
 build_libsrt_darwin_arm64() {
@@ -254,6 +281,8 @@ build_libsrt_darwin_arm64() {
     -DCMAKE_OSX_ARCHITECTURES=arm64 \
     -DCMAKE_OSX_DEPLOYMENT_TARGET="$MACOSX_DEPLOYMENT_TARGET" \
     -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+    -DCMAKE_C_FLAGS="-ffile-prefix-map=$work/src=." \
+    -DCMAKE_CXX_FLAGS="-ffile-prefix-map=$work/src=." \
     -DENABLE_SHARED=OFF \
     -DENABLE_STATIC=ON \
     -DENABLE_APPS=OFF \
@@ -344,12 +373,18 @@ build_darwin_arm64() {
   cp -R "$destdir/opt/ffmpeg-live/lib" "$stage/lib"
   cp -R "$destdir/opt/ffmpeg-live/include" "$stage/include"
 
-  # Make staged pkg-config files relocatable.
+  # Make staged pkg-config files fully relocatable and strip build-host Libs.private paths
+  # (distribution ships shared libraries only; OpenSSL and libsrt are statically linked inside).
   if [ -d "$stage/lib/pkgconfig" ]; then
     local pc
     shopt -s nullglob
     for pc in "$stage"/lib/pkgconfig/*.pc; do
-      sed -i '' 's|^prefix=/opt/ffmpeg-live$|prefix=${pcfiledir}/../..|' "$pc"
+      sed -i '' \
+        -e 's|^prefix=/opt/ffmpeg-live$|prefix=${pcfiledir}/../..|' \
+        -e 's|^libdir=/opt/ffmpeg-live/lib$|libdir=${prefix}/lib|' \
+        -e 's|^includedir=/opt/ffmpeg-live/include$|includedir=${prefix}/include|' \
+        -e 's|^Libs\.private:.*$|Libs.private:|' \
+        "$pc"
     done
     shopt -u nullglob
   fi

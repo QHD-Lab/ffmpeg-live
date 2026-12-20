@@ -32,7 +32,7 @@ jobs:
         run: ./scripts/build-darwin-arm64.sh
       - name: Check linked libraries and configure flags
         run: ./scripts/check-linkage.sh out/darwin-arm64 out/ffmpeg-live-darwin-arm64.configure.txt
-      - name: Run AES SRT loopback smoke test
+      - name: Run SRT and RTMP/RTMPS loopback smoke tests
         run: ./scripts/smoke.sh out/darwin-arm64
       - name: Inspect staged output
         run: |
