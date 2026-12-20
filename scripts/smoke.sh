@@ -97,101 +97,16 @@ esac
 # -----------------------------------------------------------------------------
 # 2. Component allowlist verification.
 # -----------------------------------------------------------------------------
-ff -protocols > "$TMP/protocols.txt"
-ff -muxers > "$TMP/muxers.txt"
-ff -demuxers > "$TMP/demuxers.txt"
-ff -bsfs > "$TMP/bsfs.txt"
-ff -encoders > "$TMP/encoders.txt"
-ff -decoders > "$TMP/decoders.txt"
-
-if has_group srt; then
-  grep -Eq '^[[:space:]]+srt$' "$TMP/protocols.txt" || fail "missing srt protocol"
-  grep -Eq ' mpegts ' "$TMP/muxers.txt" || fail "missing mpegts muxer"
-  grep -Eq ' mpegts ' "$TMP/demuxers.txt" || fail "missing mpegts demuxer"
-  for bsf in h264_metadata hevc_metadata; do
-    grep -Eq "^[[:space:]]*$bsf$" "$TMP/bsfs.txt" || fail "missing srt bsf $bsf"
-  done
-fi
-
-if has_group rtmp; then
-  echo "$buildconf" | grep -q -- '--enable-openssl' || fail "missing --enable-openssl for rtmp group"
-  for proto in tcp tls rtmp rtmps; do
-    grep -Eq "^[[:space:]]+$proto$" "$TMP/protocols.txt" || fail "missing $proto protocol"
-  done
-  for legacy in rtmpe rtmpt rtmpte rtmpts; do
-    if grep -Eq "^[[:space:]]+$legacy$" "$TMP/protocols.txt"; then
-      fail "unexpected legacy protocol enabled: $legacy"
-    fi
-  done
-  grep -Eq ' flv ' "$TMP/muxers.txt" || fail "missing flv muxer"
-  grep -Eq ' flv ' "$TMP/demuxers.txt" || fail "missing flv demuxer"
-  grep -Eq '^[[:space:]]*aac_adtstoasc$' "$TMP/bsfs.txt" || fail "missing aac_adtstoasc bsf"
-fi
-
-for bsf in h264_mp4toannexb hevc_mp4toannexb extract_extradata; do
-  grep -Eq "^[[:space:]]*$bsf$" "$TMP/bsfs.txt" || fail "missing core bsf $bsf"
-done
-
-for enc in h264_videotoolbox hevc_videotoolbox aac_at; do
-  grep -Eq " $enc " "$TMP/encoders.txt" || fail "missing encoder $enc"
-done
-
-for dec in h264 hevc aac; do
-  grep -Eq " $dec " "$TMP/decoders.txt" || fail "missing decoder $dec"
-done
-
-# Verify required parsers are present in build configuration (used by mpegts and flv demuxers).
-for parser in h264 hevc aac; do
-  echo "$buildconf" | grep -Eq -- "--enable-parser=[^[:space:]]*[=',]$parser([,'[:space:]]|$)" \
-    || fail "missing parser $parser in -buildconf"
-done
-
-if has_group rtsp; then
-  echo "$buildconf" | grep -q -- '--enable-openssl' || fail "missing --enable-openssl for rtsp group"
-  for proto in tcp udp rtp tls; do
-    grep -Eq "^[[:space:]]+$proto$" "$TMP/protocols.txt" || fail "missing $proto protocol for rtsp group"
-  done
-  for dmx in rtsp sdp rtp; do
-    grep -Eq "^ D[[:space:]]+$dmx[[:space:]]" "$TMP/demuxers.txt" || fail "missing $dmx demuxer"
-  done
-fi
-
-if has_group import; then
-  for dmx in 'matroska,webm' asf flv mxf avi 'mov,mp4,m4a,3gp,3g2,mj2'; do
-    grep -Fq " $dmx " "$TMP/demuxers.txt" || fail "missing import demuxer $dmx"
-  done
-  for dec in libvpx libvpx-vp9 libdav1d wmv1 wmv2 wmv3 vc1 dnxhd prores mpeg4 msmpeg4v2 msmpeg4 mpeg2video \
-             mjpeg dvvideo flv qtrle png rawvideo vp6 vp6f vp6a wmav1 wmav2 wmapro vorbis opus flac ac3 eac3 \
-             mp3float mp2float pcm_s16le pcm_s16be pcm_s24le pcm_s24be pcm_s32le pcm_f32le pcm_u8; do
-    grep -Eq " $dec " "$TMP/decoders.txt" || fail "missing import decoder $dec"
-  done
-  # VP8/VP9 must decode through libvpx and AV1 through dav1d (native decoders stay disabled).
-  for dec in vp8 vp9 av1; do
-    if grep -Eq "^ [A-Z.]{6} $dec " "$TMP/decoders.txt"; then
-      fail "unexpected native $dec decoder (import group uses libvpx/dav1d)"
-    fi
-  done
-  echo "$buildconf" | grep -q -- '--enable-libvpx' || fail "missing --enable-libvpx"
-  echo "$buildconf" | grep -q -- '--enable-libdav1d' || fail "missing --enable-libdav1d"
-fi
-
-# Strict encoder and muxer allowlists: encoding is VideoToolbox/AudioToolbox only, and the rtsp and
-# import groups add no muxers (no RTSP/RTP publishing, no remuxing in FFmpeg).
-allowed_encoders="aac_at h264_videotoolbox hevc_videotoolbox"
-got_encoders=$(awk 'f && NF {print $2} /^ ------/ {f=1}' "$TMP/encoders.txt" | LC_ALL=C sort | tr '\n' ' ' | sed 's/ $//')
-[ "$got_encoders" = "$allowed_encoders" ] || fail "encoder allowlist mismatch: got '$got_encoders', expected '$allowed_encoders'"
-allowed_muxers="null"
-has_group srt && allowed_muxers="$allowed_muxers mpegts adts latm"
-has_group rtmp && allowed_muxers="$allowed_muxers flv"
-got_muxers=$(awk 'f && NF {print $2} /^ ---/ {f=1}' "$TMP/muxers.txt")
-[ -n "$got_muxers" ] || fail "could not parse ffmpeg -muxers output"
-for mux in $got_muxers; do
-  case " $allowed_muxers " in
-    *" $mux "*) ;;
-    *) fail "unexpected muxer enabled: $mux" ;;
-  esac
-done
-echo "ok   components: enabled groups ($ENABLED_GROUPS) allowlist verified"
+# Exact allowlist (single source: scripts/components.allow, shared with check-linkage.sh):
+#   - what the binary registers (protocols, muxers, demuxers, encoders, decoders, bsfs, filters) must equal
+#     the explicit + configure-selected names for the enabled groups;
+#   - -buildconf must request exactly the explicit names in every category (incl. parsers, hwaccels, switches).
+# shellcheck source=components.sh
+. "$ROOT/scripts/components.sh"
+check_runtime_components "$FF" || fail "registered components differ from scripts/components.allow"
+echo "$buildconf" > "$TMP/buildconf.txt"
+check_configure_components "$TMP/buildconf.txt" || fail "-buildconf components differ from scripts/components.allow"
+echo "ok   components: enabled groups ($ENABLED_GROUPS) match the exact allowlist ($COMPONENT_CATEGORIES)"
 
 # Baseline fixture frame counts for loopback comparison.
 src_v_frames=$(fp -v error -select_streams v:0 -count_frames \

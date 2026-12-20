@@ -36,6 +36,8 @@ jobs:
         run: ./scripts/build-darwin-arm64.sh
       - name: Check linked libraries and configure flags
         run: ./scripts/check-linkage.sh out/darwin-arm64 out/ffmpeg-live-darwin-arm64.configure.txt
+      - name: Regression-test the exact component allowlist
+        run: ./scripts/test-components.sh out/darwin-arm64 out/ffmpeg-live-darwin-arm64.configure.txt
       - name: Run SRT, RTMP/RTMPS and RTSP loopback and import decoding smoke tests
         run: ./scripts/smoke.sh out/darwin-arm64
       - name: Inspect staged output

@@ -36,6 +36,8 @@ FFmpeg 只负责网络传输、封装与解码，**不开任何软件编码器�
 
 完整的 FFmpeg `configure` 参数记录在产物目录的 `ffmpeg-live-darwin-arm64.configure.txt`（与 `ffmpeg -buildconf` 一致），构建脚本逻辑见 [scripts/lib.sh](scripts/lib.sh)。
 
+**组件白名单（唯一来源 [scripts/components.allow](scripts/components.allow)）**：按分组列出每类组件（开关与外部库、协议、封装、解封装、编码器、解码器、解析器、码流过滤器、滤镜、硬件加速）的允许集合，分「显式请求」和「configure 自动带入」两种。`check-linkage.sh` 要求 `configure.txt` 的显式请求与之**完全一致**，出现其他 `--enable-<类别>=` 列表也判失败；`smoke.sh` 要求构建出的 `ffmpeg` 实际注册的协议、封装、解封装、编解码器、码流过滤器与滤镜与「显式 + 自动」集合完全一致，并对 `-buildconf` 做同样的显式核对。`scripts/test-components.sh` 对每一类各注入一个违规组件做回归测试（CI 每次运行）。改 `scripts/lib.sh` 的组件开关时须同步改白名单。
+
 ### 下游 Helper 集成要点（RTSP 与导入）
 
 - **RTSP 协议白名单与输入格式**：打开 RTSP 流时显式指定输入格式 `rtsp`，并设置 `protocol_whitelist=rtsp,rtp,tcp,udp,tls`（PRD 4.2A），使配置自动带入的 `http` 与本地 `file` 协议在运行期不可达；传输方式用 `rtsp_transport`（`tcp` 推荐，或 `udp`），读写超时用 `timeout`（微秒）。
@@ -107,8 +109,9 @@ FFmpeg 只负责网络传输、封装与解码，**不开任何软件编码器�
 ./scripts/build-darwin-arm64.sh
 
 # 2. 检查 otool -L 仅含系统库与 @rpath，断言无构建机路径残留、configure 记录不含 gpl / nonfree，
-#    且开关、编码器与封装器均在白名单内
+#    且全部组件与 scripts/components.allow 完全一致；再对白名单逐类注入违规做回归测试
 ./scripts/check-linkage.sh out/darwin-arm64 out/ffmpeg-live-darwin-arm64.configure.txt
+./scripts/test-components.sh out/darwin-arm64 out/ffmpeg-live-darwin-arm64.configure.txt
 
 # 3. 运行全量 127.0.0.1 冒烟测试（许可与组件白名单、AES-128 SRT 回环与错密钥拒绝、
 #    RTMP 回环、RTMPS 可信/不可信证书与主机名校验、尽力而为 Enhanced RTMP HEVC、

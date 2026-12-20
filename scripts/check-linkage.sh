@@ -9,9 +9,9 @@
 #      configure.txt, pkg-config files, or Mach-O binaries (OpenSSL/libsrt are static
 #      with neutral /opt/ffmpeg-live prefix/openssldir).
 #   6. configure.txt (and ffmpeg -buildconf) contain NO gpl or nonfree tokens.
-#   7. configure.txt component allowlist: only known feature switches and external libraries
-#      (static OpenSSL/libsrt/libvpx/dav1d, system zlib, Apple VideoToolbox/AudioToolbox), only the three
-#      VideoToolbox/AudioToolbox encoders, and only null/mpegts/flv muxers.
+#   7. configure.txt component allowlist: every --enable-* request (feature switches/external libraries,
+#      protocol, muxer, demuxer, encoder, decoder, parser, bsf, filter, hwaccel) matches
+#      scripts/components.allow exactly, and no other --enable-<category>= list appears.
 set -euo pipefail
 
 if [ $# -lt 2 ]; then
@@ -48,35 +48,14 @@ if [ -d "$STAGE_DIR/lib/pkgconfig" ]; then
 fi
 echo "ok   configure.txt and pkg-config files have no build-host paths"
 
-# Component allowlist on the recorded configure flags (catches e.g. --enable-libx264 or an extra encoder/muxer).
-allowed_switches=" shared pthreads network small version3 videotoolbox audiotoolbox openssl zlib libsrt libvpx libdav1d "
-for flag in $(tr ' ' '\n' < "$CONF_TXT" | sed -n "s/^'\{0,1\}--enable-\([a-z0-9_]*\)'\{0,1\}$/\1/p"); do
-  case "$allowed_switches" in
-    *" $flag "*) ;;
-    *) fail "configure switch --enable-$flag is not in the allowlist" ;;
-  esac
-done
-# configure.txt quotes multi-value lists (--enable-encoder='a,b,c'), so accept an optional quote after '='.
-list_enabled() {
-  tr ' ' '\n' < "$CONF_TXT" | sed -n "s/^--enable-$1='\{0,1\}\([^']*\)'\{0,1\}$/\1/p" | tr ',' '\n'
-}
-encoders=$(list_enabled encoder)
-[ -n "$encoders" ] || fail "no --enable-encoder= entries parsed from $CONF_TXT"
-for item in $encoders; do
-  case "$item" in
-    h264_videotoolbox|hevc_videotoolbox|aac_at) ;;
-    *) fail "encoder $item is not in the allowlist (encoding is VideoToolbox/AudioToolbox only)" ;;
-  esac
-done
-muxers=$(list_enabled muxer)
-[ -n "$muxers" ] || fail "no --enable-muxer= entries parsed from $CONF_TXT"
-for item in $muxers; do
-  case "$item" in
-    null|mpegts|flv) ;;
-    *) fail "muxer $item is not in the allowlist" ;;
-  esac
-done
-echo "ok   configure.txt component allowlist (switches, encoders, muxers)"
+# Exact component allowlist on the recorded configure flags (single source: scripts/components.allow).
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+# shellcheck source=../versions.env
+. "$ROOT/versions.env"
+# shellcheck source=components.sh
+. "$ROOT/scripts/components.sh"
+check_configure_components "$CONF_TXT" || fail "configure.txt components differ from scripts/components.allow"
+echo "ok   configure.txt component allowlist (exact: $COMPONENT_CATEGORIES)"
 
 check_macho_deps() {
   local target=$1 is_dylib=$2
