@@ -9,6 +9,9 @@
 #      configure.txt, pkg-config files, or Mach-O binaries (OpenSSL/libsrt are static
 #      with neutral /opt/ffmpeg-live prefix/openssldir).
 #   6. configure.txt (and ffmpeg -buildconf) contain NO gpl or nonfree tokens.
+#   7. configure.txt component allowlist: every --enable-* request (feature switches/external libraries,
+#      protocol, muxer, demuxer, encoder, decoder, parser, bsf, filter, hwaccel) matches
+#      scripts/components.allow exactly, and no other --enable-<category>= list appears.
 set -euo pipefail
 
 if [ $# -lt 2 ]; then
@@ -44,6 +47,15 @@ if [ -d "$STAGE_DIR/lib/pkgconfig" ]; then
   fi
 fi
 echo "ok   configure.txt and pkg-config files have no build-host paths"
+
+# Exact component allowlist on the recorded configure flags (single source: scripts/components.allow).
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+# shellcheck source=../versions.env
+. "$ROOT/versions.env"
+# shellcheck source=components.sh
+. "$ROOT/scripts/components.sh"
+check_configure_components "$CONF_TXT" || fail "configure.txt components differ from scripts/components.allow"
+echo "ok   configure.txt component allowlist (exact: $COMPONENT_CATEGORIES)"
 
 check_macho_deps() {
   local target=$1 is_dylib=$2
@@ -124,8 +136,10 @@ for lib in "$STAGE_DIR"/lib/*.dylib; do
 done
 [ "$found_dylibs" -ge 4 ] || fail "expected at least 4 dylibs in $STAGE_DIR/lib, found $found_dylibs"
 
-# Verify the 4 required helper libraries exist.
-for req in libavformat libavcodec libavutil libswresample; do
+# Verify the required helper libraries exist (libswscale too unless it was disabled, i.e. import group on).
+required_libs="libavformat libavcodec libavutil libswresample"
+grep -q -- '--disable-swscale' "$CONF_TXT" || required_libs="$required_libs libswscale"
+for req in $required_libs; do
   [ -L "$STAGE_DIR/lib/$req.dylib" ] || [ -f "$STAGE_DIR/lib/$req.dylib" ] \
     || fail "missing required library $req.dylib in $STAGE_DIR/lib"
 done

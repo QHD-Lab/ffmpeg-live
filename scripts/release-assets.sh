@@ -27,7 +27,7 @@ for lic in "$OUT"/licenses/*; do
   [ -f "$lic" ] && cp "$lic" "$dist/"
 done
 
-# Copy & verify the three exact upstream source tarballs (prefer staged out/sources/, fallback to fetch).
+# Copy & verify the exact upstream source tarballs (prefer staged out/sources/, fallback to fetch).
 stage_source() {
   local url=$1 expected=$2 name=${3:-${1##*/}}
   if [ -f "$OUT/sources/$name" ]; then
@@ -47,6 +47,10 @@ stage_source() {
 stage_source "$FFMPEG_URL" "$FFMPEG_SHA256"
 stage_source "$OPENSSL_URL" "$OPENSSL_SHA256"
 stage_source "$LIBSRT_URL" "$LIBSRT_SHA256" "$LIBSRT_ARCHIVE"
+if has_group import; then
+  stage_source "$LIBVPX_URL" "$LIBVPX_SHA256" "$LIBVPX_ARCHIVE"
+  stage_source "$DAV1D_URL" "$DAV1D_SHA256"
+fi
 
 # Any local patches applied to upstream sources.
 shopt -s nullglob

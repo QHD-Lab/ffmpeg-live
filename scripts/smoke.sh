@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # smoke.sh <staged-dir>
 # Verifies license, component allowlist, encrypted SRT loopback, RTMP loopback,
-# RTMPS TLS certificate + hostname verification (positive & negative), and best-effort
-# Enhanced RTMP (HEVC via VideoToolbox). All sockets bind strictly to 127.0.0.1.
+# RTMPS TLS certificate + hostname verification (positive & negative), best-effort
+# Enhanced RTMP (HEVC via VideoToolbox), RTSP client pull over TCP and UDP with Digest
+# authentication (positive & negative) against a test-only Python server, and import-group
+# decoding of every committed test/fixtures/import clip. All sockets bind strictly to 127.0.0.1.
 set -euo pipefail
 
 if [ $# -lt 1 ]; then
@@ -95,60 +97,16 @@ esac
 # -----------------------------------------------------------------------------
 # 2. Component allowlist verification.
 # -----------------------------------------------------------------------------
-ff -protocols > "$TMP/protocols.txt"
-ff -muxers > "$TMP/muxers.txt"
-ff -demuxers > "$TMP/demuxers.txt"
-ff -bsfs > "$TMP/bsfs.txt"
-ff -encoders > "$TMP/encoders.txt"
-ff -decoders > "$TMP/decoders.txt"
-
-if has_group srt; then
-  grep -Eq '^[[:space:]]+srt$' "$TMP/protocols.txt" || fail "missing srt protocol"
-  grep -Eq ' mpegts ' "$TMP/muxers.txt" || fail "missing mpegts muxer"
-  grep -Eq ' mpegts ' "$TMP/demuxers.txt" || fail "missing mpegts demuxer"
-  for bsf in h264_metadata hevc_metadata; do
-    grep -Eq "^[[:space:]]*$bsf$" "$TMP/bsfs.txt" || fail "missing srt bsf $bsf"
-  done
-fi
-
-if has_group rtmp; then
-  echo "$buildconf" | grep -q -- '--enable-openssl' || fail "missing --enable-openssl for rtmp group"
-  for proto in tcp tls rtmp rtmps; do
-    grep -Eq "^[[:space:]]+$proto$" "$TMP/protocols.txt" || fail "missing $proto protocol"
-  done
-  for legacy in rtmpe rtmpt rtmpte rtmpts; do
-    if grep -Eq "^[[:space:]]+$legacy$" "$TMP/protocols.txt"; then
-      fail "unexpected legacy protocol enabled: $legacy"
-    fi
-  done
-  grep -Eq ' flv ' "$TMP/muxers.txt" || fail "missing flv muxer"
-  grep -Eq ' flv ' "$TMP/demuxers.txt" || fail "missing flv demuxer"
-  grep -Eq '^[[:space:]]*aac_adtstoasc$' "$TMP/bsfs.txt" || fail "missing aac_adtstoasc bsf"
-fi
-
-for bsf in h264_mp4toannexb hevc_mp4toannexb extract_extradata; do
-  grep -Eq "^[[:space:]]*$bsf$" "$TMP/bsfs.txt" || fail "missing core bsf $bsf"
-done
-
-for enc in h264_videotoolbox hevc_videotoolbox aac_at; do
-  grep -Eq " $enc " "$TMP/encoders.txt" || fail "missing encoder $enc"
-done
-
-for dec in h264 hevc aac; do
-  grep -Eq " $dec " "$TMP/decoders.txt" || fail "missing decoder $dec"
-done
-
-# Verify required parsers are present in build configuration (used by mpegts and flv demuxers).
-for parser in h264 hevc aac; do
-  echo "$buildconf" | grep -Eq -- "--enable-parser=[^[:space:]]*[=',]$parser([,'[:space:]]|$)" \
-    || fail "missing parser $parser in -buildconf"
-done
-
-# Ensure no GPL software video encoders sneaked in.
-if grep -Eq ' libx264 | libx265 | libxvid ' "$TMP/encoders.txt"; then
-  fail "unexpected GPL software encoder found"
-fi
-echo "ok   components: enabled groups ($ENABLED_GROUPS) allowlist verified"
+# Exact allowlist (single source: scripts/components.allow, shared with check-linkage.sh):
+#   - what the binary registers (protocols, muxers, demuxers, encoders, decoders, bsfs, filters) must equal
+#     the explicit + configure-selected names for the enabled groups;
+#   - -buildconf must request exactly the explicit names in every category (incl. parsers, hwaccels, switches).
+# shellcheck source=components.sh
+. "$ROOT/scripts/components.sh"
+check_runtime_components "$FF" || fail "registered components differ from scripts/components.allow"
+echo "$buildconf" > "$TMP/buildconf.txt"
+check_configure_components "$TMP/buildconf.txt" || fail "-buildconf components differ from scripts/components.allow"
+echo "ok   components: enabled groups ($ENABLED_GROUPS) match the exact allowlist ($COMPONENT_CATEGORIES)"
 
 # Baseline fixture frame counts for loopback comparison.
 src_v_frames=$(fp -v error -select_streams v:0 -count_frames \
@@ -156,6 +114,8 @@ src_v_frames=$(fp -v error -select_streams v:0 -count_frames \
 src_a_frames=$(fp -v error -select_streams a:0 -count_frames \
   -show_entries stream=nb_read_frames -of default=noprint_wrappers=1:nokey=1 "$FIXTURE" | head -n 1)
 echo "== fixture baseline: h264=${src_v_frames} frames, aac=${src_a_frames} frames"
+min_v=$(( src_v_frames > 10 ? src_v_frames - 10 : 1 ))
+min_a=$(( src_a_frames > 10 ? src_a_frames - 10 : 1 ))
 
 probe_media_file() {
   local file=$1 expected_vcodec=$2 expected_acodec=$3 min_v=$4 min_a=$5 label=$6
@@ -251,8 +211,6 @@ if has_group rtmp; then
   wait "$rtmp_rx_pid" \
     || { echo "--- rtmp-rx.log ---"; cat "$TMP/rtmp-rx.log"; fail "RTMP listener exited non-zero"; }
 
-  min_v=$(( src_v_frames > 10 ? src_v_frames - 10 : 1 ))
-  min_a=$(( src_a_frames > 10 ? src_a_frames - 10 : 1 ))
   probe_media_file "$OUT_RTMP_FLV" h264 aac "$min_v" "$min_a" "RTMP loopback"
 
   # 4b. Ephemeral CA + server certificate generation for RTMPS tests (deleted on EXIT; never printed).
@@ -525,6 +483,171 @@ PY
 
     probe_media_file "$OUT_HEVC_FLV" hevc aac "$min_v" "$min_a" "Enhanced RTMP (HEVC) loopback"
   fi
+fi
+
+# -----------------------------------------------------------------------------
+# 5. RTSP client pull (TCP interleaved / UDP) + Digest authentication.
+# test/rtsp-server.py is a test-only stdlib server (DESCRIBE/SETUP/PLAY, RTP H.264 + AAC, RTCP BYE
+# at the end); FFmpeg's own -rtsp_flags listen mode would only exercise the server side and needs an
+# RTSP muxer, which the distributed build deliberately does not enable.
+# Every pull uses the PRD 4.2A protocol whitelist and an explicit -f rtsp input format.
+# -----------------------------------------------------------------------------
+if has_group rtsp; then
+  PYTHON_BIN=$(command -v python3 || true)
+  [ -n "$PYTHON_BIN" ] || fail "python3 not found for test-only RTSP server"
+  RTSP_SERVER="$ROOT/test/rtsp-server.py"
+  [ -f "$RTSP_SERVER" ] || fail "missing $RTSP_SERVER"
+  RTSP_WHITELIST="rtsp,rtp,tcp,udp,tls"
+
+  # Ephemeral Digest credentials (random, never printed, deleted with $TMP on EXIT).
+  RTSP_CRED_DIR="$TMP/rtsp-creds"
+  mkdir -p "$RTSP_CRED_DIR"
+  chmod 700 "$RTSP_CRED_DIR"
+  RTSP_USER="smoke$(od -An -N3 -tx1 /dev/urandom | tr -d ' \n')"
+  RTSP_SECRET=$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')
+  ( umask 077; printf '%s:%s\n' "$RTSP_USER" "$RTSP_SECRET" > "$RTSP_CRED_DIR/creds" )
+
+  # Logs may contain the URL (ffmpeg prints its input URL, including userinfo): redact before printing.
+  show_log() { echo "--- ${1##*/} ---"; sed "s/$RTSP_SECRET/***/g" "$1"; }
+
+  start_rtsp_server() {
+    local port=$1 events=$2
+    shift 2
+    local ready="$TMP/rtsp-$port.ready" i=0
+    "$PYTHON_BIN" -I "$RTSP_SERVER" "$port" "$FIXTURE" "$ready" "$events" "$@" \
+      > "$TMP/rtsp-$port-server.log" 2>&1 &
+    rtsp_server_pid=$!
+    while [ ! -f "$ready" ] && [ "$i" -lt 50 ]; do
+      sleep 0.1
+      i=$((i + 1))
+    done
+    [ -f "$ready" ] || { show_log "$TMP/rtsp-$port-server.log"; fail "RTSP test server on 127.0.0.1:$port did not become ready"; }
+  }
+
+  rtsp_pull() {
+    local port=$1 transport=$2 userinfo=$3 out=$4 log=$5
+    ff -y -protocol_whitelist "$RTSP_WHITELIST" -rtsp_transport "$transport" -timeout 5000000 \
+      -f rtsp -i "rtsp://${userinfo}127.0.0.1:$port/live/smoke" -c copy -f mpegts "$out" > "$log" 2>&1
+  }
+
+  # run_rtsp_positive <label> <port> <tcp|udp> <userinfo> [creds-file]
+  run_rtsp_positive() {
+    local label=$1 port=$2 transport=$3 userinfo=$4
+    shift 4
+    local out="$TMP/rtsp-$port.ts" log="$TMP/rtsp-$port-client.log" events="$TMP/rtsp-$port.events"
+    echo "== running RTSP pull ($label) on 127.0.0.1:$port"
+    start_rtsp_server "$port" "$events" "$@"
+    rtsp_pull "$port" "$transport" "$userinfo" "$out" "$log" \
+      || { show_log "$log"; show_log "$TMP/rtsp-$port-server.log"; stop_bg "$rtsp_server_pid"; fail "RTSP pull failed ($label)"; }
+    wait "$rtsp_server_pid" \
+      || { show_log "$TMP/rtsp-$port-server.log"; fail "RTSP test server exited non-zero ($label)"; }
+    cat "$events"
+    grep -qx "transport=$transport track=0" "$events" && grep -qx "transport=$transport track=1" "$events" \
+      || fail "RTSP ($label): server did not see $transport transport for both tracks"
+    grep -qx 'bye' "$events" || fail "RTSP ($label): server did not finish the stream"
+    probe_media_file "$out" h264 aac "$min_v" "$min_a" "RTSP $label"
+  }
+
+  # run_rtsp_negative <label> <port> <userinfo>: Digest-protected server MUST reject and send no media.
+  run_rtsp_negative() {
+    local label=$1 port=$2 userinfo=$3
+    local out="$TMP/rtsp-$port.ts" log="$TMP/rtsp-$port-client.log" events="$TMP/rtsp-$port.events"
+    echo "== verifying RTSP rejection ($label) on 127.0.0.1:$port"
+    start_rtsp_server "$port" "$events" "$RTSP_CRED_DIR/creds"
+    if rtsp_pull "$port" tcp "$userinfo" "$out" "$log"; then
+      stop_bg "$rtsp_server_pid"
+      fail "RTSP pull unexpectedly succeeded for negative case: $label"
+    fi
+    stop_bg "$rtsp_server_pid"
+    grep -q '401 Unauthorized' "$log" \
+      || { show_log "$log"; fail "RTSP negative case ($label) failed, but not with 401 Unauthorized"; }
+    if grep -q '^auth=ok' "$events" || grep -q '^sent' "$events"; then
+      cat "$events"
+      fail "RTSP negative case ($label): server accepted credentials or sent media"
+    fi
+    [ ! -s "$out" ] || fail "RTSP negative case ($label): client wrote media"
+    echo "ok   RTSP negative check ($label): 401 Unauthorized, no media sent"
+  }
+
+  run_rtsp_positive "TCP interleaved" 19121 tcp ""
+  run_rtsp_positive "UDP" 19122 udp ""
+  run_rtsp_positive "TCP + Digest auth" 19123 tcp "$RTSP_USER:$RTSP_SECRET@" "$RTSP_CRED_DIR/creds"
+  grep -qx 'auth=ok method=PLAY' "$TMP/rtsp-19123.events" || fail "RTSP Digest: PLAY was not authenticated"
+  run_rtsp_negative "wrong password" 19124 "$RTSP_USER:x$RTSP_SECRET@"
+  run_rtsp_negative "no credentials" 19125 ""
+fi
+
+# -----------------------------------------------------------------------------
+# 6. Import-group decoding: every committed fixture (test/make-fixtures.sh) must decode with no errors.
+# ffprobe -count_frames runs the real decoders; `ffmpeg -f null` is not usable because it re-encodes
+# to wrapped_avframe/pcm and this build intentionally has no such encoders.
+# -----------------------------------------------------------------------------
+if has_group import; then
+  IMPORT_DIR="$ROOT/test/fixtures/import"
+  decode_stream() {
+    local file=$1 sel=$2 label=$3
+    fp -v error -select_streams "$sel" -count_frames -show_entries stream=codec_name,nb_read_frames \
+      -of default=noprint_wrappers=1 "$file" > "$TMP/import-probe.txt" 2> "$TMP/import-probe.err" \
+      || { cat "$TMP/import-probe.err"; fail "import decode ($label): ffprobe failed"; }
+    if [ -s "$TMP/import-probe.err" ]; then
+      cat "$TMP/import-probe.err"
+      fail "import decode ($label): decoder reported errors"
+    fi
+    decoded_codec=$(awk -F= '/^codec_name=/{print $2; exit}' "$TMP/import-probe.txt")
+    decoded_frames=$(awk -F= '/^nb_read_frames=/{print $2; exit}' "$TMP/import-probe.txt")
+  }
+
+  # file | video codec | decoded video frames | audio codec | decoded audio frames ("-" = no such stream)
+  import_cases=0
+  while read -r file vcodec vframes acodec aframes; do
+    [ -n "$file" ] || continue
+    path="$IMPORT_DIR/$file"
+    [ -f "$path" ] || fail "missing import fixture $path"
+    result="ok   import decode $file:"
+    if [ "$vcodec" != - ]; then
+      decode_stream "$path" v:0 "$file video"
+      [ "$decoded_codec" = "$vcodec" ] || fail "import decode ($file): video codec '$decoded_codec', expected '$vcodec'"
+      [ "${decoded_frames:-0}" = "$vframes" ] || fail "import decode ($file): decoded ${decoded_frames:-0} video frames, expected $vframes"
+      result="$result $vcodec ($decoded_frames frames)"
+    fi
+    if [ "$acodec" != - ]; then
+      decode_stream "$path" a:0 "$file audio"
+      [ "$decoded_codec" = "$acodec" ] || fail "import decode ($file): audio codec '$decoded_codec', expected '$acodec'"
+      [ "${decoded_frames:-0}" = "$aframes" ] || fail "import decode ($file): decoded ${decoded_frames:-0} audio frames, expected $aframes"
+      result="$result $acodec ($decoded_frames frames)"
+    fi
+    echo "$result"
+    import_cases=$((import_cases + 1))
+  done <<'CASES'
+vp9-opus.webm      vp9        5 opus      26
+vp8-vorbis.webm    vp8        5 vorbis    24
+vp9-alpha.webm     vp9        5 -         -
+av1-flac.mkv       av1        5 flac      24
+mpeg4-eac3.mkv     mpeg4      5 eac3      16
+wmv2-wmav2.wmv     wmv2       5 wmav2     11
+wmav1.wma          -          - wmav1     11
+flv1-mp3.flv       flv1       5 mp3       21
+dnxhr-pcm.mxf      dnxhd      3 pcm_s24le 3
+mpeg2-pcm.mxf      mpeg2video 5 pcm_s16le 5
+prores.mxf         prores     5 -         -
+qtrle-alpha.mov    qtrle      5 -         -
+png-alpha.mov      png        5 -         -
+msmpeg4v3-ac3.avi  msmpeg4v3  5 ac3       16
+mjpeg-mp2.avi      mjpeg      5 mp2       21
+rawvideo-pcm.avi   rawvideo   5 pcm_u8    25
+CASES
+  fixture_count=$(find "$IMPORT_DIR" -type f | wc -l | tr -d ' ')
+  [ "$import_cases" = "$fixture_count" ] || fail "import fixtures ($fixture_count) and decode cases ($import_cases) differ"
+
+  # Alpha must survive decoding: libvpx exposes the WebM alpha plane (FFmpeg's native vp9 decoder drops it).
+  for spec in vp9-alpha.webm:yuva420p qtrle-alpha.mov:argb png-alpha.mov:rgba; do
+    file=${spec%%:*}
+    want=${spec#*:}
+    got=$(fp -v error -select_streams v:0 -read_intervals '%+#1' -show_entries frame=pix_fmt \
+      -of default=noprint_wrappers=1:nokey=1 "$IMPORT_DIR/$file" | head -n 1)
+    [ "$got" = "$want" ] || fail "import decode ($file): decoded pixel format '$got', expected alpha format '$want'"
+    echo "ok   import alpha $file: decoded as $got"
+  done
 fi
 
 echo "PASS smoke"

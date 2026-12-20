@@ -137,23 +137,28 @@ collect_ffmpeg_flags() {
     )
   fi
 
-  # ---------------------------------------------------------------------------
-  # Group: rtmp (V1 RTMP/RTMPS + V2 Enhanced RTMP via FLV; shares static OpenSSL 3)
-  # Relies on core group's h264/hevc/aac parsers (used by flv demuxer AVSTREAM_PARSE_HEADERS)
-  # and extract_extradata bsf (used by flv muxer for Annex-B -> AVCC/HVCC sequence header).
-  # aac_adtstoasc is explicitly enabled for ADTS AAC (e.g. MPEG-TS -c copy) -> FLV muxing.
-  # Legacy rtmpt/rtmpts/rtmpe/rtmpte and SWF zlib decompression stay disabled.
-  # ---------------------------------------------------------------------------
-  if has_group rtmp; then
+  # TLS for rtmps:// and rtsps:// (rtmp and rtsp groups) shares the static OpenSSL 3 build.
+  if has_group rtmp || has_group rtsp; then
     case "$CRYPTO_BACKEND" in
       openssl)
         FFMPEG_FLAGS+=(--enable-openssl)
         ;;
       *)
-        echo "ERROR: rtmp group currently requires CRYPTO_BACKEND=openssl (got '$CRYPTO_BACKEND')" >&2
+        echo "ERROR: rtmp/rtsp groups currently require CRYPTO_BACKEND=openssl (got '$CRYPTO_BACKEND')" >&2
         exit 1
         ;;
     esac
+  fi
+
+  # ---------------------------------------------------------------------------
+  # Group: rtmp (V1 RTMP/RTMPS + V2 Enhanced RTMP via FLV; shares static OpenSSL 3)
+  # Relies on core group's h264/hevc/aac parsers (used by flv demuxer AVSTREAM_PARSE_HEADERS)
+  # and extract_extradata bsf (used by flv muxer for Annex-B -> AVCC/HVCC sequence header).
+  # aac_adtstoasc is explicitly enabled for ADTS AAC (e.g. MPEG-TS -c copy) -> FLV muxing.
+  # Legacy rtmpt/rtmpts/rtmpe/rtmpte stay disabled. With the import group's system zlib, rtmp also compiles
+  # the opt-in SWF verification decompressor (rtmp_swfverify); the Helper never sets that option.
+  # ---------------------------------------------------------------------------
+  if has_group rtmp; then
     FFMPEG_FLAGS+=(
       --enable-protocol=tcp,tls,rtmp,rtmps
       --enable-demuxer=flv
@@ -163,27 +168,46 @@ collect_ffmpeg_flags() {
   fi
 
   # ---------------------------------------------------------------------------
-  # Reserved Group: import (V1 offline import conversion; disabled in SRT minimal probe)
-  # Note: enabling this group also requires adding pinned libvpx (and optional dav1d) builds.
+  # Group: rtsp (V1-IP IN-05A RTSP/RTSPS client pull over TCP interleaved or UDP; PRD 4.2A)
+  # Client only: no rtsp/rtp muxers and no listen-mode server is needed by qhd-live-stream-input.
+  # configure auto-selects for the rtsp demuxer: http protocol (RTSP-over-HTTP tunnelling) and rtpdec's
+  # asf/mov/mpegts/rm demuxers + srtp (RTP payload formats); the Helper's protocol_whitelist
+  # (rtsp,rtp,tcp,udp,tls) keeps http/file unreachable at runtime.
+  # H.264/HEVC/AAC depacketizers live in rtpdec; parsers/decoders come from the core group.
+  # rtsps:// reuses the static OpenSSL 3 tls protocol (same verification rules as rtmps).
   # ---------------------------------------------------------------------------
-  if has_group import; then
+  if has_group rtsp; then
     FFMPEG_FLAGS+=(
-      --enable-demuxer=matroska,mov,asf,flv,mxf,avi
-      --enable-muxer=mov,mp4,matroska
-      --enable-encoder=prores_videotoolbox
-      --enable-decoder=wmv1,wmv2,wmv3,vc1,vp8,vp9,dnxhd,qtrle,png,wmav1,wmav2,pcm_s16le,pcm_s24le,pcm_f32le
-      --enable-filter=scale,yadif,bwdif
+      --enable-protocol=tcp,udp,rtp,tls
+      --enable-demuxer=rtsp,sdp,rtp
     )
   fi
 
   # ---------------------------------------------------------------------------
-  # Reserved Group: rtsp (V2 IN-05 RTSP/RTSPS input; disabled in SRT minimal probe)
+  # Group: import (V1-IP IN-09 offline import conversion; decode only, PRD 3.4 / 4.7)
+  # FFmpeg demuxes and decodes formats macOS cannot play natively; re-encoding is done by the importer
+  # through VideoToolbox/AudioToolbox directly, so this group enables NO encoders and NO muxers.
+  #   containers: MKV/WebM (matroska), WMV/WMA (asf), FLV, MXF, AVI, MOV/MP4 (for DNxHD/HR, ProRes in MXF, alpha codecs)
+  #   video:      VP8/VP9 via static libvpx (decode only; also decodes WebM alpha), AV1 via static dav1d,
+  #               WMV1/WMV2/WMV3/VC-1, DNxHD/DNxHR, ProRes, MPEG-4 Part 2 / MS-MPEG4 v2/v3, MPEG-2, MJPEG, DV,
+  #               Sorenson H.263 (flv1), legacy alpha: QuickTime Animation (qtrle), PNG, rawvideo, VP6/VP6F/VP6A
+  #   audio:      WMA v1/v2/Pro, Vorbis, Opus, FLAC, AC-3/E-AC-3, MP3/MP2, common PCM
+  # libswscale is built (see top of this function) for pixel-format conversion before VideoToolbox.
+  # zlib is the macOS system /usr/lib/libz.1.dylib (re-enabled despite --disable-autodetect): required by the
+  # PNG decoder (PNG-in-MOV alpha) and by zlib-compressed Matroska tracks / compressed MOV headers.
   # ---------------------------------------------------------------------------
-  if has_group rtsp; then
+  if has_group import; then
     FFMPEG_FLAGS+=(
-      --enable-openssl
-      --enable-protocol=tcp,udp,rtp,tls
-      --enable-demuxer=rtsp,sdp,rtp
+      --enable-zlib
+      --enable-libvpx
+      --enable-libdav1d
+      --enable-demuxer=matroska,asf,flv,mxf,avi,mov
+      --enable-decoder=libvpx_vp8,libvpx_vp9,libdav1d
+      --enable-decoder=wmv1,wmv2,wmv3,vc1,dnxhd,prores,mpeg4,msmpeg4v2,msmpeg4v3,mpeg2video,mjpeg,dvvideo,flv
+      --enable-decoder=qtrle,png,rawvideo,vp6,vp6f,vp6a
+      --enable-decoder=wmav1,wmav2,wmapro,vorbis,opus,flac,ac3,eac3,mp3float,mp2float
+      --enable-decoder=pcm_s16le,pcm_s16be,pcm_s24le,pcm_s24be,pcm_s32le,pcm_f32le,pcm_u8
+      --enable-parser=vp8,vp9,av1,vc1,dnxhd,mpeg4video,mpegvideo,mjpeg,png,ac3,flac,mpegaudio,opus,vorbis
     )
   fi
 
@@ -301,12 +325,67 @@ build_libsrt_darwin_arm64() {
   fi
 }
 
+build_libvpx_darwin_arm64() {
+  local work=$1 prefix=$2
+  local vpx_dest="$work/libvpx-dest"
+  echo "== libvpx $LIBVPX_VERSION (static, VP8/VP9 decoders only, darwin-arm64)"
+  tar -xzf "$DL/$LIBVPX_ARCHIVE" -C "$work/src"
+  rm -rf "$vpx_dest"
+  (
+    cd "$work/src/libvpx-$LIBVPX_VERSION"
+    # libvpx embeds its configure command line in vpx_codec_build_config(), so only neutral
+    # arguments go on the command line: the fixed /opt/ffmpeg-live prefix (installed via DESTDIR)
+    # and flags that carry build paths (-ffile-prefix-map) are passed through CFLAGS instead.
+    # arm64-darwin24-gcc is the macOS 15 target, matching MACOSX_DEPLOYMENT_TARGET.
+    CFLAGS="-mmacosx-version-min=$MACOSX_DEPLOYMENT_TARGET -ffile-prefix-map=$work=." \
+    CXXFLAGS="-mmacosx-version-min=$MACOSX_DEPLOYMENT_TARGET -ffile-prefix-map=$work=." \
+      ./configure \
+        --target=arm64-darwin24-gcc \
+        --prefix=/opt/ffmpeg-live \
+        --enable-static --disable-shared --enable-pic \
+        --disable-vp8-encoder --disable-vp9-encoder \
+        --enable-vp8-decoder --enable-vp9-decoder \
+        --enable-vp9-highbitdepth \
+        --disable-examples --disable-tools --disable-docs --disable-unit-tests \
+        --disable-webm-io --disable-libyuv \
+        --disable-install-bins --disable-install-docs
+    make -j"$JOBS"
+    make DESTDIR="$vpx_dest" install
+  )
+  cp -R "$vpx_dest/opt/ffmpeg-live/." "$prefix/"
+  sed -i '' 's|^prefix=/opt/ffmpeg-live$|prefix=${pcfiledir}/../..|' "$prefix/lib/pkgconfig/vpx.pc"
+}
+
+build_dav1d_darwin_arm64() {
+  local work=$1 prefix=$2
+  echo "== dav1d $DAV1D_VERSION (static, darwin-arm64)"
+  tar -xJf "$DL/${DAV1D_URL##*/}" -C "$work/src"
+  CFLAGS="-arch arm64 -mmacosx-version-min=$MACOSX_DEPLOYMENT_TARGET -ffile-prefix-map=$work=." \
+  LDFLAGS="-arch arm64 -mmacosx-version-min=$MACOSX_DEPLOYMENT_TARGET" \
+    meson setup "$work/dav1d-build" "$work/src/dav1d-$DAV1D_VERSION" \
+      --prefix="$prefix" \
+      --libdir=lib \
+      --buildtype=release \
+      --default-library=static \
+      -Db_ndebug=true \
+      -Denable_tools=false \
+      -Denable_examples=false \
+      -Denable_tests=false \
+      -Denable_docs=false
+  ninja -C "$work/dav1d-build" -j "$JOBS"
+  meson install -C "$work/dav1d-build"
+}
+
 build_darwin_arm64() {
   require_host Darwin arm64
   require_tool clang "install Xcode Command Line Tools"
   require_tool cmake "install via 'brew install cmake'"
   require_tool pkg-config "install via 'brew install pkgconf'"
   require_tool perl "macOS system perl"
+  if has_group import; then
+    require_tool meson "install via 'brew install meson' (dav1d build)"
+    require_tool ninja "install via 'brew install ninja' (dav1d build)"
+  fi
 
   local platform="darwin-arm64"
   local work="$ROOT/build/$platform"
@@ -317,12 +396,16 @@ build_darwin_arm64() {
   rm -rf "$work" "$OUT"
   mkdir -p "$work/src" "$prefix" "$destdir" "$OUT/licenses" "$OUT/sources"
 
-  # 1. Fetch & verify all three pinned upstream source tarballs.
+  # 1. Fetch & verify all pinned upstream source tarballs.
   fetch "$FFMPEG_URL" "$FFMPEG_SHA256"
   fetch "$OPENSSL_URL" "$OPENSSL_SHA256"
   fetch "$LIBSRT_URL" "$LIBSRT_SHA256" "$LIBSRT_ARCHIVE"
+  if has_group import; then
+    fetch "$LIBVPX_URL" "$LIBVPX_SHA256" "$LIBVPX_ARCHIVE"
+    fetch "$DAV1D_URL" "$DAV1D_SHA256"
+  fi
 
-  # 2. Build static crypto backend and static libsrt into isolated prefix.
+  # 2. Build static crypto backend, libsrt, libvpx and dav1d into isolated prefix.
   case "$CRYPTO_BACKEND" in
     openssl)
       build_openssl_darwin_arm64 "$work" "$prefix"
@@ -335,6 +418,11 @@ build_darwin_arm64() {
 
   if has_group srt; then
     build_libsrt_darwin_arm64 "$work" "$prefix"
+  fi
+
+  if has_group import; then
+    build_libvpx_darwin_arm64 "$work" "$prefix"
+    build_dav1d_darwin_arm64 "$work" "$prefix"
   fi
 
   # 3. Extract FFmpeg and apply any local patches (sorted by filename).
@@ -374,7 +462,7 @@ build_darwin_arm64() {
   cp -R "$destdir/opt/ffmpeg-live/include" "$stage/include"
 
   # Make staged pkg-config files fully relocatable and strip build-host Libs.private paths
-  # (distribution ships shared libraries only; OpenSSL and libsrt are statically linked inside).
+  # (distribution ships shared libraries only; OpenSSL, libsrt, libvpx and dav1d are statically linked inside).
   if [ -d "$stage/lib/pkgconfig" ]; then
     local pc
     shopt -s nullglob
@@ -406,12 +494,21 @@ build_darwin_arm64() {
   esac
   cp "$work/src/openssl-$OPENSSL_VERSION/LICENSE.txt" "$OUT/licenses/LICENSE-openssl.txt"
   cp "$work/src/srt-$LIBSRT_VERSION/LICENSE" "$OUT/licenses/LICENSE-libsrt.txt"
+  if has_group import; then
+    cp "$work/src/libvpx-$LIBVPX_VERSION/LICENSE" "$OUT/licenses/LICENSE-libvpx.txt"
+    cp "$work/src/libvpx-$LIBVPX_VERSION/PATENTS" "$OUT/licenses/PATENTS-libvpx.txt"
+    cp "$work/src/dav1d-$DAV1D_VERSION/COPYING" "$OUT/licenses/LICENSE-dav1d.txt"
+  fi
   cp "$ROOT/LICENSE" "$OUT/licenses/LICENSE-scripts.txt"
   cp -R "$OUT/licenses" "$stage/licenses"
 
   cp "$DL/${FFMPEG_URL##*/}" "$OUT/sources/${FFMPEG_URL##*/}"
   cp "$DL/${OPENSSL_URL##*/}" "$OUT/sources/${OPENSSL_URL##*/}"
   cp "$DL/$LIBSRT_ARCHIVE" "$OUT/sources/$LIBSRT_ARCHIVE"
+  if has_group import; then
+    cp "$DL/$LIBVPX_ARCHIVE" "$OUT/sources/$LIBVPX_ARCHIVE"
+    cp "$DL/${DAV1D_URL##*/}" "$OUT/sources/${DAV1D_URL##*/}"
+  fi
 
   shopt -s nullglob
   local patch_files=("$ROOT"/patches/*.patch)

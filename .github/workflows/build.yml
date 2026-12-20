@@ -21,18 +21,24 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - name: Ensure build tools (cmake and pkg-config)
+      - name: Ensure build tools (cmake, pkg-config, meson and ninja)
         run: |
           command -v cmake >/dev/null 2>&1 || brew install cmake
           command -v pkg-config >/dev/null 2>&1 || brew install pkgconf
+          command -v meson >/dev/null 2>&1 || brew install meson
+          command -v ninja >/dev/null 2>&1 || brew install ninja
           cmake --version
           pkg-config --version
+          meson --version
+          ninja --version
           clang --version
       - name: Build LGPL FFmpeg shared libraries (darwin-arm64)
         run: ./scripts/build-darwin-arm64.sh
       - name: Check linked libraries and configure flags
         run: ./scripts/check-linkage.sh out/darwin-arm64 out/ffmpeg-live-darwin-arm64.configure.txt
-      - name: Run SRT and RTMP/RTMPS loopback smoke tests
+      - name: Regression-test the exact component allowlist
+        run: ./scripts/test-components.sh out/darwin-arm64 out/ffmpeg-live-darwin-arm64.configure.txt
+      - name: Run SRT, RTMP/RTMPS and RTSP loopback and import decoding smoke tests
         run: ./scripts/smoke.sh out/darwin-arm64
       - name: Inspect staged output
         run: |
@@ -69,5 +75,5 @@ jobs:
           prerelease=""
           case "$GITHUB_REF_NAME" in *-*) prerelease="--prerelease" ;; esac
           gh release create "$GITHUB_REF_NAME" dist/* -R "$GITHUB_REPOSITORY" --verify-tag $prerelease \
-            --title "$GITHUB_REF_NAME (FFmpeg $FFMPEG_VERSION, OpenSSL $OPENSSL_VERSION, libsrt $LIBSRT_VERSION)" \
-            --notes "Pure LGPL ($LICENSE_MODE) macOS arm64 FFmpeg $FFMPEG_VERSION shared-library builds with statically linked OpenSSL $OPENSSL_VERSION and libsrt $LIBSRT_VERSION. Enabled groups: $ENABLED_GROUPS. Built from the attached upstream source tarballs using the scripts in ffmpeg-live-$GITHUB_REF_NAME-build-scripts.tar.gz. See ffmpeg-live-darwin-arm64.configure.txt and README.md for full configure flags and rebuild instructions."
+            --title "$GITHUB_REF_NAME (FFmpeg $FFMPEG_VERSION, OpenSSL $OPENSSL_VERSION, libsrt $LIBSRT_VERSION, libvpx $LIBVPX_VERSION, dav1d $DAV1D_VERSION)" \
+            --notes "Pure LGPL ($LICENSE_MODE) macOS arm64 FFmpeg $FFMPEG_VERSION shared-library builds with statically linked OpenSSL $OPENSSL_VERSION, libsrt $LIBSRT_VERSION, libvpx $LIBVPX_VERSION (VP8/VP9 decode only) and dav1d $DAV1D_VERSION. Enabled groups: $ENABLED_GROUPS. Built from the attached upstream source tarballs using the scripts in ffmpeg-live-$GITHUB_REF_NAME-build-scripts.tar.gz. See ffmpeg-live-darwin-arm64.configure.txt and README.md for full configure flags and rebuild instructions."

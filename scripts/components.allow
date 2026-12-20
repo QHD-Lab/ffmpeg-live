@@ -1,0 +1,61 @@
+# Allowed FFmpeg components: the single source read (via scripts/components.sh) by
+# scripts/check-linkage.sh (exact match of the configure.txt --enable-* requests) and
+# scripts/smoke.sh (exact match of what the built ffmpeg registers, plus the same configure check on -buildconf).
+#
+# Line format: <group> <category> <explicit|auto> <configure names...>
+#   group:    a versions.env ENABLED_GROUPS entry, or license-<LICENSE_MODE>
+#   category: switch (bare --enable-<name>) protocol muxer demuxer encoder decoder parser bsf filter hwaccel
+#   explicit: requested by scripts/lib.sh; must match configure.txt exactly
+#   auto:     pulled in by configure's dependency selection (not requested); allowed only at runtime
+# Names are FFmpeg configure names (e.g. protocol libsrt, decoder libvpx_vp9); smoke maps runtime names back.
+# Changing scripts/lib.sh flags requires the matching change here, or check-linkage/smoke fail.
+
+license-lgplv3 switch   explicit version3
+
+core   switch   explicit shared pthreads network small videotoolbox audiotoolbox
+core   protocol explicit file pipe
+core   muxer    explicit null
+core   encoder  explicit h264_videotoolbox hevc_videotoolbox aac_at
+core   decoder  explicit h264 hevc aac
+core   hwaccel  explicit h264_videotoolbox hevc_videotoolbox
+core   parser   explicit h264 hevc aac
+core   bsf      explicit h264_mp4toannexb hevc_mp4toannexb extract_extradata
+core   filter   explicit abuffer abuffersink aresample aformat anull atrim buffer buffersink null format trim
+# ffmpeg CLI dependency (ffmpeg_select): autorotate/crop filters.
+core   filter   auto     crop hflip rotate transpose vflip
+
+srt    switch   explicit libsrt
+srt    protocol explicit libsrt
+srt    demuxer  explicit mpegts
+srt    muxer    explicit mpegts
+srt    parser   explicit aac_latm
+srt    bsf      explicit h264_metadata hevc_metadata
+# mpegts_muxer_select.
+srt    muxer    auto     adts latm
+srt    parser   auto     ac3
+srt    bsf      auto     vvc_mp4toannexb
+
+rtmp   switch   explicit openssl
+rtmp   protocol explicit tcp tls rtmp rtmps
+rtmp   demuxer  explicit flv
+rtmp   muxer    explicit flv
+rtmp   bsf      explicit aac_adtstoasc
+
+rtsp   switch   explicit openssl
+rtsp   protocol explicit tcp udp rtp tls
+rtsp   demuxer  explicit rtsp sdp rtp
+# rtsp_demuxer_select (RTSP-over-HTTP tunnelling; blocked at runtime by the Helper's protocol_whitelist)
+# and rtpdec_select (RTP payload formats).
+rtsp   protocol auto     http
+rtsp   demuxer  auto     asf mov mpegts rm
+
+import switch   explicit zlib libvpx libdav1d
+import demuxer  explicit matroska asf flv mxf avi mov
+import decoder  explicit libvpx_vp8 libvpx_vp9 libdav1d
+import decoder  explicit wmv1 wmv2 wmv3 vc1 dnxhd prores mpeg4 msmpeg4v2 msmpeg4v3 mpeg2video mjpeg dvvideo flv
+import decoder  explicit qtrle png rawvideo vp6 vp6f vp6a
+import decoder  explicit wmav1 wmav2 wmapro vorbis opus flac ac3 eac3 mp3float mp2float
+import decoder  explicit pcm_s16le pcm_s16be pcm_s24le pcm_s24be pcm_s32le pcm_f32le pcm_u8
+import parser   explicit vp8 vp9 av1 vc1 dnxhd mpeg4video mpegvideo mjpeg png ac3 flac mpegaudio opus vorbis
+# flv_decoder_select.
+import decoder  auto     h263
