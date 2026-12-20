@@ -9,6 +9,9 @@
 #      configure.txt, pkg-config files, or Mach-O binaries (OpenSSL/libsrt are static
 #      with neutral /opt/ffmpeg-live prefix/openssldir).
 #   6. configure.txt (and ffmpeg -buildconf) contain NO gpl or nonfree tokens.
+#   7. configure.txt component allowlist: only known feature switches and external libraries
+#      (static OpenSSL/libsrt/libvpx/dav1d, system zlib, Apple VideoToolbox/AudioToolbox), only the three
+#      VideoToolbox/AudioToolbox encoders, and only null/mpegts/flv muxers.
 set -euo pipefail
 
 if [ $# -lt 2 ]; then
@@ -44,6 +47,36 @@ if [ -d "$STAGE_DIR/lib/pkgconfig" ]; then
   fi
 fi
 echo "ok   configure.txt and pkg-config files have no build-host paths"
+
+# Component allowlist on the recorded configure flags (catches e.g. --enable-libx264 or an extra encoder/muxer).
+allowed_switches=" shared pthreads network small version3 videotoolbox audiotoolbox openssl zlib libsrt libvpx libdav1d "
+for flag in $(tr ' ' '\n' < "$CONF_TXT" | sed -n "s/^'\{0,1\}--enable-\([a-z0-9_]*\)'\{0,1\}$/\1/p"); do
+  case "$allowed_switches" in
+    *" $flag "*) ;;
+    *) fail "configure switch --enable-$flag is not in the allowlist" ;;
+  esac
+done
+# configure.txt quotes multi-value lists (--enable-encoder='a,b,c'), so accept an optional quote after '='.
+list_enabled() {
+  tr ' ' '\n' < "$CONF_TXT" | sed -n "s/^--enable-$1='\{0,1\}\([^']*\)'\{0,1\}$/\1/p" | tr ',' '\n'
+}
+encoders=$(list_enabled encoder)
+[ -n "$encoders" ] || fail "no --enable-encoder= entries parsed from $CONF_TXT"
+for item in $encoders; do
+  case "$item" in
+    h264_videotoolbox|hevc_videotoolbox|aac_at) ;;
+    *) fail "encoder $item is not in the allowlist (encoding is VideoToolbox/AudioToolbox only)" ;;
+  esac
+done
+muxers=$(list_enabled muxer)
+[ -n "$muxers" ] || fail "no --enable-muxer= entries parsed from $CONF_TXT"
+for item in $muxers; do
+  case "$item" in
+    null|mpegts|flv) ;;
+    *) fail "muxer $item is not in the allowlist" ;;
+  esac
+done
+echo "ok   configure.txt component allowlist (switches, encoders, muxers)"
 
 check_macho_deps() {
   local target=$1 is_dylib=$2
@@ -124,8 +157,10 @@ for lib in "$STAGE_DIR"/lib/*.dylib; do
 done
 [ "$found_dylibs" -ge 4 ] || fail "expected at least 4 dylibs in $STAGE_DIR/lib, found $found_dylibs"
 
-# Verify the 4 required helper libraries exist.
-for req in libavformat libavcodec libavutil libswresample; do
+# Verify the required helper libraries exist (libswscale too unless it was disabled, i.e. import group on).
+required_libs="libavformat libavcodec libavutil libswresample"
+grep -q -- '--disable-swscale' "$CONF_TXT" || required_libs="$required_libs libswscale"
+for req in $required_libs; do
   [ -L "$STAGE_DIR/lib/$req.dylib" ] || [ -f "$STAGE_DIR/lib/$req.dylib" ] \
     || fail "missing required library $req.dylib in $STAGE_DIR/lib"
 done
