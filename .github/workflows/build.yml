@@ -1,0 +1,73 @@
+name: build
+
+on:
+  pull_request:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build-darwin-arm64:
+    name: build darwin-arm64
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Ensure build tools (cmake and pkg-config)
+        run: |
+          command -v cmake >/dev/null 2>&1 || brew install cmake
+          command -v pkg-config >/dev/null 2>&1 || brew install pkgconf
+          cmake --version
+          pkg-config --version
+          clang --version
+      - name: Build LGPL FFmpeg shared libraries (darwin-arm64)
+        run: ./scripts/build-darwin-arm64.sh
+      - name: Check linked libraries and configure flags
+        run: ./scripts/check-linkage.sh out/darwin-arm64 out/ffmpeg-live-darwin-arm64.configure.txt
+      - name: Run AES SRT loopback smoke test
+        run: ./scripts/smoke.sh out/darwin-arm64
+      - name: Inspect staged output
+        run: |
+          ls -la out/
+          ls -la out/darwin-arm64/bin out/darwin-arm64/lib out/licenses out/sources
+          cat out/SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: ffmpeg-live-darwin-arm64
+          path: out/
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-darwin-arm64]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: ffmpeg-live-darwin-arm64
+          path: out
+      - name: Assemble release assets
+        run: ./scripts/release-assets.sh "$GITHUB_REF_NAME"
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          . ./versions.env
+          prerelease=""
+          case "$GITHUB_REF_NAME" in *-*) prerelease="--prerelease" ;; esac
+          gh release create "$GITHUB_REF_NAME" dist/* -R "$GITHUB_REPOSITORY" --verify-tag $prerelease \
+            --title "$GITHUB_REF_NAME (FFmpeg $FFMPEG_VERSION, OpenSSL $OPENSSL_VERSION, libsrt $LIBSRT_VERSION)" \
+            --notes "Pure LGPL ($LICENSE_MODE) macOS arm64 FFmpeg $FFMPEG_VERSION shared-library builds with statically linked OpenSSL $OPENSSL_VERSION and libsrt $LIBSRT_VERSION. Enabled groups: $ENABLED_GROUPS. Built from the attached upstream source tarballs using the scripts in ffmpeg-live-$GITHUB_REF_NAME-build-scripts.tar.gz. See ffmpeg-live-darwin-arm64.configure.txt and README.md for full configure flags and rebuild instructions."

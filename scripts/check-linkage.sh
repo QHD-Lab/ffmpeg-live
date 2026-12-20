@@ -1,0 +1,122 @@
+#!/usr/bin/env bash
+# check-linkage.sh <staged-dir> <configure-txt>
+# Verifies every built dylib and CLI executable in <staged-dir>:
+#   1. Mach-O arm64 only.
+#   2. Every dylib install_name uses @rpath/.
+#   3. otool -L has ZERO non-system dependencies (only @rpath/libav*|libsw*, /usr/lib/*, /System/Library/*).
+#   4. CLI binaries carry @executable_path/../lib rpath and no build-host paths.
+#   5. configure.txt (and ffmpeg -buildconf) contain NO gpl or nonfree tokens.
+set -euo pipefail
+
+if [ $# -lt 2 ]; then
+  echo "Usage: $0 <staged-dir> <configure-txt>" >&2
+  exit 2
+fi
+
+STAGE_DIR=$1
+CONF_TXT=$2
+
+[ -d "$STAGE_DIR/lib" ] || { echo "ERROR: missing $STAGE_DIR/lib" >&2; exit 1; }
+[ -d "$STAGE_DIR/bin" ] || { echo "ERROR: missing $STAGE_DIR/bin" >&2; exit 1; }
+[ -f "$CONF_TXT" ] || { echo "ERROR: missing $CONF_TXT" >&2; exit 1; }
+
+fail() { echo "LINKAGE CHECK FAILED: $*" >&2; exit 1; }
+
+# 1. Assert configure.txt contains neither gpl nor nonfree.
+echo "== checking configure.txt for prohibited license tokens (gpl / nonfree)"
+cat "$CONF_TXT"
+if grep -qiE 'gpl|nonfree' "$CONF_TXT"; then
+  fail "prohibited token (gpl or nonfree) found in $CONF_TXT"
+fi
+echo "ok   configure.txt has no gpl or nonfree"
+
+check_macho_deps() {
+  local target=$1 is_dylib=$2
+  local archs
+  archs=$(lipo -archs "$target")
+  [ "$archs" = "arm64" ] || fail "$target arch is '$archs' (expected arm64)"
+
+  if [ "$is_dylib" -eq 1 ]; then
+    local id
+    id=$(otool -D "$target" | tail -n +2 | head -n 1 | tr -d '[:space:]')
+    case "$id" in
+      @rpath/lib*.dylib) ;;
+      *) fail "$target install_name is '$id' (expected @rpath/lib*.dylib)" ;;
+    esac
+    echo "== $target (install_name: $id)"
+  else
+    echo "== $target"
+  fi
+
+  local deps
+  deps=$(otool -L "$target" | tail -n +2 | awk '{print $1}')
+  otool -L "$target"
+
+  local dep
+  while IFS= read -r dep; do
+    [ -n "$dep" ] || continue
+    case "$dep" in
+      /usr/lib/*|/System/Library/*)
+        ;;
+      @rpath/libav*.dylib|@rpath/libsw*.dylib)
+        ;;
+      *)
+        fail "$target has disallowed dependency: $dep"
+        ;;
+    esac
+  done <<< "$deps"
+
+  # Ensure no Homebrew, /usr/local, or host-specific LC_RPATH entries leaked in.
+  # Dylibs carry @loader_path first so dlopen from any bundle or external user directory resolves
+  # sibling libav* libraries from the same directory even when Hardened Runtime strips DYLD_LIBRARY_PATH.
+  local rpaths
+  rpaths=$(otool -l "$target" | awk '/cmd LC_RPATH/{f=1;next} f&&/path /{print $2; f=0}')
+  if [ "$is_dylib" -eq 1 ]; then
+    local first_rpath
+    first_rpath=$(echo "$rpaths" | head -n 1)
+    [ "$first_rpath" = '@loader_path' ] \
+      || fail "$target first LC_RPATH must be @loader_path (got: $rpaths)"
+  else
+    echo "$rpaths" | grep -Fxq '@executable_path/../lib' \
+      || fail "$target missing LC_RPATH @executable_path/../lib (got: $rpaths)"
+  fi
+  if [ -n "$rpaths" ]; then
+    while IFS= read -r rp; do
+      [ -n "$rp" ] || continue
+      case "$rp" in
+        @executable_path/../lib|@loader_path|@loader_path/*) ;;
+        *) fail "$target has disallowed LC_RPATH: $rp" ;;
+      esac
+    done <<< "$rpaths"
+  fi
+}
+
+# 2. Check all real (non-symlink) dylibs.
+found_dylibs=0
+for lib in "$STAGE_DIR"/lib/*.dylib; do
+  [ -L "$lib" ] && continue
+  [ -f "$lib" ] || continue
+  check_macho_deps "$lib" 1
+  found_dylibs=$((found_dylibs + 1))
+done
+[ "$found_dylibs" -ge 4 ] || fail "expected at least 4 dylibs in $STAGE_DIR/lib, found $found_dylibs"
+
+# Verify the 4 required helper libraries exist.
+for req in libavformat libavcodec libavutil libswresample; do
+  [ -L "$STAGE_DIR/lib/$req.dylib" ] || [ -f "$STAGE_DIR/lib/$req.dylib" ] \
+    || fail "missing required library $req.dylib in $STAGE_DIR/lib"
+done
+
+# 3. Check ffmpeg and ffprobe executables.
+for exe in ffmpeg ffprobe; do
+  [ -x "$STAGE_DIR/bin/$exe" ] || fail "missing executable $STAGE_DIR/bin/$exe"
+  check_macho_deps "$STAGE_DIR/bin/$exe" 0
+done
+
+# 4. Also assert ffmpeg -buildconf contains neither gpl nor nonfree.
+buildconf=$("$STAGE_DIR/bin/ffmpeg" -hide_banner -buildconf)
+if echo "$buildconf" | grep -qiE 'gpl|nonfree'; then
+  fail "prohibited token (gpl or nonfree) found in ffmpeg -buildconf"
+fi
+
+echo "PASS check-linkage ($found_dylibs dylibs + ffmpeg + ffprobe; system & @rpath deps only; zero gpl/nonfree)"
