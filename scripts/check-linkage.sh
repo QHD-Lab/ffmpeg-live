@@ -5,7 +5,10 @@
 #   2. Every dylib install_name uses @rpath/.
 #   3. otool -L has ZERO non-system dependencies (only @rpath/libav*|libsw*, /usr/lib/*, /System/Library/*).
 #   4. CLI binaries carry @executable_path/../lib rpath and no build-host paths.
-#   5. configure.txt (and ffmpeg -buildconf) contain NO gpl or nonfree tokens.
+#   5. No build-host paths (/Users/, /opt/homebrew/, /usr/local/Cellar/) leak into
+#      configure.txt, pkg-config files, or Mach-O binaries (OpenSSL/libsrt are static
+#      with neutral /opt/ffmpeg-live prefix/openssldir).
+#   6. configure.txt (and ffmpeg -buildconf) contain NO gpl or nonfree tokens.
 set -euo pipefail
 
 if [ $# -lt 2 ]; then
@@ -29,6 +32,18 @@ if grep -qiE 'gpl|nonfree' "$CONF_TXT"; then
   fail "prohibited token (gpl or nonfree) found in $CONF_TXT"
 fi
 echo "ok   configure.txt has no gpl or nonfree"
+
+HOST_PATH_RE='/Users/|/opt/homebrew/|/usr/local/Cellar/'
+if grep -Eq "$HOST_PATH_RE" "$CONF_TXT"; then
+  fail "build-host path leaked into $CONF_TXT"
+fi
+if [ -d "$STAGE_DIR/lib/pkgconfig" ]; then
+  if grep -rnE "$HOST_PATH_RE" "$STAGE_DIR/lib/pkgconfig/" >/dev/null 2>&1; then
+    grep -rnE "$HOST_PATH_RE" "$STAGE_DIR/lib/pkgconfig/" >&2 || true
+    fail "build-host path leaked into $STAGE_DIR/lib/pkgconfig/*.pc"
+  fi
+fi
+echo "ok   configure.txt and pkg-config files have no build-host paths"
 
 check_macho_deps() {
   local target=$1 is_dylib=$2
@@ -89,6 +104,14 @@ check_macho_deps() {
       esac
     done <<< "$rpaths"
   fi
+
+  # Ensure no build-host paths (e.g. /Users/<user>/... or Homebrew prefix) were baked into binaries.
+  local leaked
+  leaked=$(strings "$target" | grep -E "$HOST_PATH_RE" | head -n 5 || true)
+  if [ -n "$leaked" ]; then
+    echo "$leaked" >&2
+    fail "$target contains leaked build-host path(s)"
+  fi
 }
 
 # 2. Check all real (non-symlink) dylibs.
@@ -119,4 +142,4 @@ if echo "$buildconf" | grep -qiE 'gpl|nonfree'; then
   fail "prohibited token (gpl or nonfree) found in ffmpeg -buildconf"
 fi
 
-echo "PASS check-linkage ($found_dylibs dylibs + ffmpeg + ffprobe; system & @rpath deps only; zero gpl/nonfree)"
+echo "PASS check-linkage ($found_dylibs dylibs + ffmpeg + ffprobe; system & @rpath deps only; zero build-host paths; zero gpl/nonfree)"
